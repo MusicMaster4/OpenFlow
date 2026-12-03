@@ -23,7 +23,7 @@ contains(
   /if \(captureSource !== 'system'\) \{\s*engageCaptureMute\(\);/,
   'system-audio capture does not duck other apps',
 );
-contains(mainSource, /sendOverlayFeedback\('stop-sound'\)/, 'system-audio capture stops cue sounds');
+contains(overlaySource, /system: '\.\.\/assets\/audio\/system\.mp3'/, 'overlay loads the system cue');
 contains(
   mainSource,
   /hadLiveCapture && !wasSystemAudio/,
@@ -88,7 +88,7 @@ function captureScenario(initial = {}) {
     state: { engineReady: true, serviceOnline: true, listening: false, captureMode: null,
       captureSource: null, dictationSessionId: null, ...initial },
     process: { platform: 'win32' }, Date: { now: () => 1000 },
-    currentDictationStartedAt: 999, HANDS_FREE_SOUND_DELAY_MS: 250,
+    pendingMicStartSoundSession: null, currentDictationStartedAt: 999, HANDS_FREE_SOUND_DELAY_MS: 250,
     suppressStartRequestsUntil: 0, suppressStartSoundUntil: 0,
     pendingSystemAudioFeedback: null,
     normalizeCaptureMode: x => x, normalizeCaptureSource: x => x,
@@ -105,28 +105,49 @@ function captureScenario(initial = {}) {
   vm.runInContext(handsFreeLogic + startLogic, sandbox);
   return { sandbox, events };
 }
-for (const initial of [
-  {},
-  { listening: true, captureMode: 'hold', captureSource: 'system', dictationSessionId: 20 },
-  { listening: true, captureMode: 'hold', captureSource: 'microphone', dictationSessionId: 20 },
-  { listening: true, captureMode: 'hands-free', captureSource: 'microphone', dictationSessionId: 20 },
-]) {
-  const { sandbox, events } = captureScenario(initial);
-  sandbox.startListening('hands-free', 'system');
-  assert.strictEqual(events.filter(e => e.sound === 'handsfree').length, 1,
-    'direct, rapid, and source-upgrade activation must play hands-free feedback');
-  const soundIndex = events.findIndex(e => e.sound === 'handsfree');
-  assert(events.findIndex(e => e.type === 'stop-sound') < soundIndex,
-    'source upgrade must not clear the hands-free sound');
-  assert(!events.some(e => e.type === 'mute'), 'system audio must remain audible');
-  sandbox.startListening('hands-free', 'system');
-  assert.strictEqual(events.filter(e => e.sound === 'handsfree').length, 1,
-    'repeated mode events must not duplicate feedback');
+for (const mode of ['hold', 'hands-free']) {
+  for (const initial of [
+    {},
+    { listening: true, captureMode: 'hold', captureSource: 'microphone', dictationSessionId: 20 },
+    { listening: true, captureMode: 'hands-free', captureSource: 'microphone', dictationSessionId: 20 },
+  ]) {
+    const { sandbox, events } = captureScenario(initial);
+    sandbox.startListening(mode, 'system');
+    sandbox.startListening(mode, 'system');
+    assert.deepStrictEqual(events.filter(e => e.sound).map(e => [e.sound, e.interrupt]),
+      [['system', true]], 'entering computer audio should play its cue once');
+    assert.strictEqual(events.filter(e => e.type === 'service-start').length, 1);
+    assert(!events.some(e => e.type === 'mute'));
+  }
 }
-const held = captureScenario();
-held.sandbox.startListening('hold', 'system');
-assert(!held.events.some(e => e.sound === 'handsfree'), 'hold capture is not hands-free');
-const microphone = captureScenario({ listening: true, captureMode: 'hold', captureSource: 'microphone' });
-microphone.sandbox.startListening('hands-free', 'microphone');
-assert(!microphone.events.some(e => e.sound === 'handsfree'), 'retain microphone start-cue suppression');
-console.log('PASS: system hands-free activation, rapid transitions, source upgrades, and duplicate events.');
+const system = captureScenario();
+system.sandbox.startListening('hold', 'system');
+system.sandbox.startListening('hands-free', 'system');
+assert.deepStrictEqual(system.events.filter(e => e.sound).map(e => e.sound), ['system', 'handsfree']);
+
+const mic = captureScenario();
+mic.sandbox.startListening('hold', 'microphone');
+assert.strictEqual(mic.sandbox.pendingMicStartSoundSession, 20);
+assert(!mic.events.some(e => e.sound), 'the start cue must wait for the input to open');
+mic.sandbox.startListening('hands-free', 'microphone');
+assert(!mic.events.some(e => e.sound), 'retain rapid microphone hands-free cue suppression');
+mic.sandbox.isCurrentDictationSession = id => id === 20;
+mic.sandbox.isBackgroundTranscriptionSession = () => false;
+mic.sandbox.extractSessionId = payload => payload.session_id;
+mic.sandbox.activeCloudTranscriptionSessions = new Set();
+const serviceHandler = mainSource.slice(mainSource.indexOf('async function handleServiceEvent('),
+  mainSource.indexOf('function handleHotkeyEvent('));
+vm.runInContext(serviceHandler, mic.sandbox);
+function listening(id) {
+  return mic.sandbox.handleServiceEvent({ type: 'state', payload: {
+    phase: 'listening', listening: true, session_id: id, source: 'microphone',
+  } });
+}
+(async () => {
+  await listening(19);
+  assert(!mic.events.some(e => e.sound), 'ignore a stale worker response');
+  await listening(20);
+  await listening(20);
+  assert.deepStrictEqual(mic.events.filter(e => e.sound).map(e => e.sound), ['start']);
+  console.log('PASS: distinct system and hands-free cues and synchronized microphone start.');
+})().catch(error => { console.error(error); process.exitCode = 1; });

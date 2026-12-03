@@ -1,272 +1,158 @@
 (function exposeFeedbackAudioController(root, factory) {
   const createFeedbackAudioController = factory();
-
   if (typeof module === 'object' && module.exports) {
     module.exports = { createFeedbackAudioController };
   }
-
-  if (root) {
-    root.createFeedbackAudioController = createFeedbackAudioController;
-  }
+  if (root) root.createFeedbackAudioController = createFeedbackAudioController;
 })(typeof globalThis === 'undefined' ? null : globalThis, () => {
   function createFeedbackAudioController(options = {}) {
-    const sources = { ...(options.sources || {}) };
-    const AudioConstructor = options.AudioConstructor || (typeof Audio === 'undefined' ? null : Audio);
-    const scheduleTimeout = options.setTimeout || setTimeout;
-    const cancelTimeout = options.clearTimeout || clearTimeout;
-    const watchdogMs = Number(options.watchdogMs) > 0 ? Number(options.watchdogMs) : 4000;
-    const volume = Number.isFinite(Number(options.volume)) ? Number(options.volume) : 0.25;
-    const onPlaybackFailure =
-      typeof options.onPlaybackFailure === 'function' ? options.onPlaybackFailure : () => {};
-
-    if (!AudioConstructor) {
-      throw new Error('Feedback audio requires an Audio constructor.');
-    }
-
-    const audioByKey = new Map();
-    const soundQueue = [];
+    const sources = options.sources || {};
+    const createContext = options.createContext || (() => new AudioContext({ latencyHint: 'interactive' }));
+    const loadBuffer = options.loadBuffer || (async (context, url) => {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Cannot load feedback sound: ${url}`);
+      return context.decodeAudioData(await response.arrayBuffer());
+    });
+    const buffers = new Map();
+    const queue = [];
+    let context = null;
+    let gain = null;
+    let active = null;
     let enabled = true;
-    let activePlayback = null;
-    let drainTimer = null;
-    let watchdogTimer = null;
     let destroyed = false;
 
-    function clearWatchdog() {
-      if (watchdogTimer !== null) {
-        cancelTimeout(watchdogTimer);
-        watchdogTimer = null;
-      }
+    function openOutput() {
+      if (context) return;
+      // The implicit default device follows output changes. Share one interactive
+      // stream so playing a short cue doesn't have to reopen the headset.
+      context = createContext();
+      gain = context.createGain();
+      gain.gain.value = options.volume ?? 0.25;
+      gain.connect(context.destination);
     }
 
-    function safelyStopAudio(audio) {
-      if (!audio) {
-        return;
-      }
-
-      try {
-        audio.pause();
-      } catch (_error) {
-        // The media element may already have lost its output device.
-      }
-
-      try {
-        audio.currentTime = 0;
-      } catch (_error) {
-        // Some failed media elements reject seeking; replacement still recovers them.
-      }
+    function closeOutput() {
+      if (context) context.close().catch(() => {});
+      context = null;
+      gain = null;
     }
 
-    function releaseActivePlayback(audio) {
-      if (!activePlayback || (audio && activePlayback.audio !== audio)) {
-        return;
-      }
-
-      clearWatchdog();
-      activePlayback = null;
-      scheduleDrain();
-    }
-
-    function createAudio(soundKey) {
-      const audio = new AudioConstructor(sources[soundKey]);
-      audio.preload = 'auto';
-      audio.volume = volume;
-      audio.addEventListener('ended', () => releaseActivePlayback(audio));
-      audio.addEventListener('error', () => recoverActivePlayback(audio, 'media-error'));
-
-      try {
-        audio.load();
-      } catch (_error) {
-        // Playback will retry with a fresh element if eager loading is unavailable.
-      }
-
-      return audio;
-    }
-
-    function replaceAudio(soundKey) {
-      const previousAudio = audioByKey.get(soundKey);
-      safelyStopAudio(previousAudio);
-      const audio = createAudio(soundKey);
-      audioByKey.set(soundKey, audio);
-      return audio;
-    }
-
-    function recoverActivePlayback(audio, reason) {
-      if (!activePlayback || activePlayback.audio !== audio) {
-        return;
-      }
-
-      const failedPlayback = activePlayback;
-      clearWatchdog();
-      activePlayback = null;
-      replaceAudio(failedPlayback.soundKey);
-
-      const willRetry = failedPlayback.attempt < 1 && enabled && !destroyed;
-      try {
-        onPlaybackFailure({
-          soundKey: failedPlayback.soundKey,
-          reason,
-          willRetry,
+    function bufferFor(key) {
+      if (!buffers.has(key)) {
+        const pending = loadBuffer(context, sources[key]).catch(error => {
+          buffers.delete(key);
+          throw error;
         });
-      } catch (_error) {
-        // Diagnostics must never prevent the recovery path itself.
+        buffers.set(key, pending);
       }
-
-      if (willRetry) {
-        soundQueue.unshift({
-          soundKey: failedPlayback.soundKey,
-          attempt: failedPlayback.attempt + 1,
-        });
-      }
-      scheduleDrain();
+      return buffers.get(key);
     }
 
-    function routeToDefaultOutput(audio) {
-      if (typeof audio.setSinkId !== 'function') {
-        return Promise.resolve();
+    function stopActive() {
+      const item = active;
+      active = null;
+      if (!item) return;
+      clearTimeout(item.timer);
+      if (item.node) {
+        item.node.onended = null;
+        item.node.stop();
+        item.node.disconnect();
       }
-
-      // Chromium can retain a removed Windows output route. Reasserting "default"
-      // makes each feedback follow the machine's current default output device.
-      return Promise.resolve(audio.setSinkId('default')).catch(() => undefined);
     }
 
-    function beginPlayback(item) {
-      const audio = audioByKey.get(item.soundKey) || replaceAudio(item.soundKey);
-      activePlayback = {
-        soundKey: item.soundKey,
-        attempt: item.attempt,
-        audio,
-      };
-
+    function recover(item, reason) {
+      if (active !== item) return;
+      stopActive();
+      closeOutput();
+      const willRetry = item.attempt === 0;
+      if (willRetry) queue.unshift({ key: item.key, attempt: 1 });
       try {
-        audio.currentTime = 0;
+        options.onPlaybackFailure?.({ soundKey: item.key, reason, willRetry });
       } catch (_error) {
-        recoverActivePlayback(audio, 'seek-failed');
-        return;
+        // A diagnostic callback must not interrupt playback recovery.
       }
-
-      clearWatchdog();
-      watchdogTimer = scheduleTimeout(() => {
-        recoverActivePlayback(audio, 'watchdog-timeout');
-      }, watchdogMs);
-
-      routeToDefaultOutput(audio)
-        .then(() => {
-          if (!activePlayback || activePlayback.audio !== audio) {
-            return undefined;
-          }
-          return audio.play();
-        })
-        .catch(() => {
-          recoverActivePlayback(audio, 'play-rejected');
-        });
+      drain();
     }
 
-    function drainSoundQueue() {
-      drainTimer = null;
-      if (destroyed || !enabled || activePlayback || soundQueue.length === 0) {
-        return;
+    async function drain() {
+      if (!enabled || destroyed || active || !queue.length) return;
+      const item = queue.shift();
+      active = item;
+      item.timer = setTimeout(() => recover(item, 'watchdog-timeout'), options.watchdogMs || 4000);
+      try {
+        openOutput();
+        const [buffer] = await Promise.all([
+          bufferFor(item.key),
+          context.state === 'running' ? undefined : context.resume(),
+        ]);
+        // A device reset or interrupt can arrive while the sample is decoding.
+        if (active !== item) return;
+        const node = context.createBufferSource();
+        node.buffer = buffer;
+        node.connect(gain);
+        node.onended = () => {
+          if (active !== item) return;
+          clearTimeout(item.timer);
+          node.disconnect();
+          active = null;
+          drain();
+        };
+        node.start();
+        item.node = node;
+      } catch (_error) {
+        recover(item, 'play-failed');
       }
-
-      const item = soundQueue.shift();
-      if (!Object.prototype.hasOwnProperty.call(sources, item.soundKey)) {
-        scheduleDrain();
-        return;
-      }
-
-      beginPlayback(item);
-    }
-
-    function scheduleDrain() {
-      if (destroyed || drainTimer !== null) {
-        return;
-      }
-
-      drainTimer = scheduleTimeout(drainSoundQueue, 0);
-    }
-
-    function cancelActivePlayback() {
-      clearWatchdog();
-      if (!activePlayback) {
-        return null;
-      }
-
-      const cancelled = activePlayback;
-      activePlayback = null;
-      safelyStopAudio(cancelled.audio);
-      return cancelled;
     }
 
     function stopAll() {
-      soundQueue.length = 0;
-      cancelActivePlayback();
-      if (drainTimer !== null) {
-        cancelTimeout(drainTimer);
-        drainTimer = null;
-      }
+      queue.length = 0;
+      stopActive();
     }
 
-    function queueSound(soundKey, queueOptions = {}) {
-      if (destroyed || !enabled || !Object.prototype.hasOwnProperty.call(sources, soundKey)) {
-        return;
-      }
-
-      if (queueOptions.interrupt) {
-        soundQueue.length = 0;
-        cancelActivePlayback();
-        soundQueue.unshift({ soundKey, attempt: 0 });
-      } else {
-        soundQueue.push({ soundKey, attempt: 0 });
-      }
-
-      scheduleDrain();
+    function queueSound(key, { interrupt = false } = {}) {
+      if (!enabled || destroyed || !Object.hasOwn(sources, key)) return;
+      if (interrupt) stopAll();
+      queue.push({ key, attempt: 0 });
+      drain();
     }
 
     function resetOutput() {
-      if (destroyed) {
-        return;
-      }
-
-      const interruptedPlayback = cancelActivePlayback();
-      for (const soundKey of Object.keys(sources)) {
-        replaceAudio(soundKey);
-      }
-      if (interruptedPlayback && enabled) {
-        soundQueue.unshift({ soundKey: interruptedPlayback.soundKey, attempt: 0 });
-      }
-      scheduleDrain();
+      if (destroyed) return;
+      if (active) queue.unshift({ key: active.key, attempt: active.attempt });
+      stopActive();
+      closeOutput();
+      if (enabled) warmOutput();
+      drain();
     }
 
-    function setEnabled(nextEnabled) {
-      enabled = Boolean(nextEnabled);
-      if (!enabled) {
+    function warmOutput() {
+      try {
+        openOutput();
+        for (const key of Object.keys(sources)) bufferFor(key).catch(() => {});
+      } catch (_error) {
+        // Retry through the regular playback recovery path on demand.
+      }
+    }
+
+    function setEnabled(value) {
+      if (enabled === Boolean(value) || destroyed) return;
+      enabled = Boolean(value);
+      if (enabled) warmOutput();
+      else {
         stopAll();
-      } else {
-        scheduleDrain();
+        closeOutput();
       }
     }
 
     function destroy() {
-      stopAll();
       destroyed = true;
-      for (const audio of audioByKey.values()) {
-        safelyStopAudio(audio);
-      }
-      audioByKey.clear();
+      stopAll();
+      closeOutput();
+      buffers.clear();
     }
 
-    for (const soundKey of Object.keys(sources)) {
-      replaceAudio(soundKey);
-    }
-
-    return {
-      destroy,
-      queueSound,
-      resetOutput,
-      setEnabled,
-      stopAll,
-    };
+    warmOutput();
+    return { destroy, queueSound, resetOutput, setEnabled, stopAll };
   }
-
   return createFeedbackAudioController;
 });

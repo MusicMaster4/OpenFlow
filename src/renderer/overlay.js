@@ -79,6 +79,7 @@ const feedbackAudio = window.createFeedbackAudioController({
     close: '../assets/audio/close.mp3',
     cancel: '../assets/audio/cancel.mp3',
     handsfree: '../assets/audio/handsfree.mp3',
+    system: '../assets/audio/system.mp3',
   },
   volume: 0.25,
   watchdogMs: 4000,

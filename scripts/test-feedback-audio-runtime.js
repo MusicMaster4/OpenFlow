@@ -50,17 +50,16 @@ async function run() {
   await windowRef.webContents.executeJavaScript(`
     (() => {
       const probe = { plays: 0, ended: 0, errors: [] };
-      const originalPlay = HTMLMediaElement.prototype.play;
-      HTMLMediaElement.prototype.play = function instrumentedFeedbackPlay(...args) {
+      const warn = console.warn;
+      console.warn = (...args) => {
+        if (String(args[0]).startsWith('Feedback sound')) probe.errors.push(String(args[0]));
+        warn.apply(console, args);
+      };
+      const originalStart = AudioBufferSourceNode.prototype.start;
+      AudioBufferSourceNode.prototype.start = function (...args) {
         probe.plays += 1;
         this.addEventListener('ended', () => { probe.ended += 1; }, { once: true });
-        this.addEventListener('error', () => {
-          probe.errors.push(this.error?.message || 'media-error');
-        }, { once: true });
-        return originalPlay.apply(this, args).catch((error) => {
-          probe.errors.push(String(error?.message || error));
-          throw error;
-        });
+        return originalStart.apply(this, args);
       };
       window.__feedbackAudioProbe = probe;
     })();
@@ -76,7 +75,7 @@ async function run() {
   windowRef.webContents.send('overlay-feedback', { type: 'reset-sound-output', payload: {} });
   windowRef.webContents.send('overlay-feedback', {
     type: 'play-sound',
-    payload: { sound: 'close', interrupt: true },
+    payload: { sound: 'system', interrupt: true },
   });
   const finalProbe = await waitForEnded(windowRef, 2);
 

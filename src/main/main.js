@@ -350,6 +350,7 @@ let pasteLastRegisteredViaElectron = false;
 let lastPasteLastRequestAt = 0;
 const pendingOverlayFeedbacks = [];
 let currentDictationStartedAt = 0;
+let pendingMicStartSoundSession = null;
 let pendingSystemAudioFeedback = null;
 let dictationSessionCounter = 0;
 let captureMuteDepth = 0;
@@ -2874,7 +2875,6 @@ function getSystemAudioControllerScriptPath() {
 
 function sendOverlayFeedback(type, payload = {}) {
   const message = { type, payload };
-  syncAudioControllerConfig();
 
   if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow.webContents.isLoading()) {
     pendingOverlayFeedbacks.push(message);
@@ -2898,6 +2898,7 @@ function playPendingSystemAudioFeedback(sessionId) {
 }
 
 function resetDictationFeedbackState() {
+  pendingMicStartSoundSession = null;
   currentDictationStartedAt = 0;
 }
 
@@ -2906,10 +2907,10 @@ function playHandsFreeSoundIfEligible() {
     return;
   }
 
-  // Microphone activation already plays a start cue; system capture does not.
-  if (state.captureSource !== 'system' &&
-      Date.now() - currentDictationStartedAt < HANDS_FREE_SOUND_DELAY_MS) {
-    return;
+  // A mic that's still opening will play its start cue once the worker is ready.
+  if (state.captureSource !== 'system') {
+    const elapsed = Date.now() - currentDictationStartedAt;
+    if (pendingMicStartSoundSession !== null || elapsed < HANDS_FREE_SOUND_DELAY_MS) return;
   }
 
   sendOverlayFeedback('play-sound', { sound: 'handsfree' });
@@ -3049,6 +3050,7 @@ function engageCaptureMute() {
     if (captureMuteDepth > 1) {
       return;
     }
+    syncAudioControllerConfig();
     sendAudioCommand('capture-begin');
   }
 }
@@ -3202,7 +3204,8 @@ function startListening(mode = 'hold', source = 'microphone') {
     });
     if (sourceChanged && nextSource === 'system') {
       releaseCaptureMute(true);
-      sendOverlayFeedback('stop-sound');
+      pendingMicStartSoundSession = null;
+      sendOverlayFeedback('play-sound', { sound: 'system', interrupt: true });
       if (state.dictationSessionId !== null) {
         sendServiceCommand('start', {
           session_id: state.dictationSessionId,
@@ -3210,8 +3213,7 @@ function startListening(mode = 'hold', source = 'microphone') {
         });
       }
     }
-    // Queue after stop-sound when upgrading the source, or it clears this cue.
-    if (nextMode === 'hands-free' && (modeChanged || sourceChanged)) {
+    if (!sourceChanged && nextMode === 'hands-free' && modeChanged) {
       playHandsFreeSoundIfEligible();
     }
     return snapshotState();
@@ -3230,20 +3232,18 @@ function startListening(mode = 'hold', source = 'microphone') {
     notice: getCaptureNotice(captureMode, captureSource),
     error: '',
   });
+  pendingMicStartSoundSession = null;
   if (captureSource === 'system') {
-    sendOverlayFeedback('stop-sound');
-    if (captureMode === 'hands-free') {
-      playHandsFreeSoundIfEligible();
-    }
+    sendOverlayFeedback('play-sound', { sound: 'system', interrupt: true });
   } else if (Date.now() >= suppressStartSoundUntil) {
-    sendOverlayFeedback('play-sound', { sound: 'start', interrupt: true });
+    pendingMicStartSoundSession = sessionId;
   }
   suppressStartSoundUntil = 0;
   suppressStartRequestsUntil = 0;
+  sendServiceCommand('start', { session_id: sessionId, source: captureSource });
   if (captureSource !== 'system') {
     engageCaptureMute();
   }
-  sendServiceCommand('start', { session_id: sessionId, source: captureSource });
   return snapshotState();
 }
 
@@ -3757,6 +3757,12 @@ async function handleServiceEvent(event) {
       }
       if (!isCurrentDictationSession(sessionId)) {
         break;
+      }
+      if (sessionId !== null && sessionId === pendingMicStartSoundSession &&
+          payload.listening && payload.source === 'microphone' &&
+          state.captureMode && state.captureSource === 'microphone') {
+        pendingMicStartSoundSession = null;
+        sendOverlayFeedback('play-sound', { sound: 'start', interrupt: true });
       }
       if (sessionId !== null && activeCloudTranscriptionSessions.has(sessionId)) {
         setState({
