@@ -129,6 +129,9 @@ const mic = captureScenario();
 mic.sandbox.startListening('hold', 'microphone');
 assert.strictEqual(mic.sandbox.pendingMicStartSoundSession, 20);
 assert(!mic.events.some(e => e.sound), 'the start cue must wait for the input to open');
+const wakeIndex = mic.events.findIndex(e => e.type === 'wake-sound-output');
+assert(wakeIndex >= 0 && wakeIndex < mic.events.findIndex(e => e.type === 'service-start'),
+  'wake the cue output before opening the mic so slow headsets reopen in parallel');
 mic.sandbox.startListening('hands-free', 'microphone');
 assert(!mic.events.some(e => e.sound), 'retain rapid microphone hands-free cue suppression');
 mic.sandbox.isCurrentDictationSession = id => id === 20;

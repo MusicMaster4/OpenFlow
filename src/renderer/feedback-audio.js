@@ -13,11 +13,16 @@
       if (!response.ok) throw new Error(`Cannot load feedback sound: ${url}`);
       return context.decodeAudioData(await response.arrayBuffer());
     });
+    // About -120 dBFS: inaudible, but not the exact zero Chromium treats as silence.
+    const KEEP_AWAKE_LEVEL = 1e-6;
+    const keepAwakeMs = options.keepAwakeMs ?? 5 * 60 * 1000;
     const buffers = new Map();
     const queue = [];
     let context = null;
     let gain = null;
     let active = null;
+    let keepAwakeNode = null;
+    let keepAwakeTimer = null;
     let enabled = true;
     let destroyed = false;
 
@@ -31,7 +36,47 @@
       gain.connect(context.destination);
     }
 
+    function stopKeepAwake() {
+      clearTimeout(keepAwakeTimer);
+      keepAwakeTimer = null;
+      const node = keepAwakeNode;
+      keepAwakeNode = null;
+      if (!node) return;
+      try {
+        node.stop();
+        node.disconnect();
+      } catch (_error) {
+        // The node may already be gone with its context.
+      }
+    }
+
+    // Chromium parks a WebAudio stream after ~30s of digital silence and reopens it
+    // on the next cue. Some headsets (e.g. Corsair HS80 with its 7.1 driver) take
+    // 150-300ms to reopen a stream, which made every cue lag behind the hotkey.
+    // An inaudible non-zero signal keeps the stream open while the user is
+    // dictating, then lets it sleep so the app does not pin the device forever.
+    function keepAwake() {
+      if (!enabled || destroyed) return;
+      try {
+        openOutput();
+        if (context.state !== 'running') context.resume().catch(() => {});
+        if (!keepAwakeNode && typeof context.createConstantSource === 'function') {
+          const node = context.createConstantSource();
+          node.offset.value = KEEP_AWAKE_LEVEL;
+          node.connect(context.destination);
+          node.start();
+          keepAwakeNode = node;
+        }
+      } catch (_error) {
+        // Playback falls back to opening the stream on demand.
+        return;
+      }
+      clearTimeout(keepAwakeTimer);
+      keepAwakeTimer = setTimeout(stopKeepAwake, keepAwakeMs);
+    }
+
     function closeOutput() {
+      stopKeepAwake();
       if (context) context.close().catch(() => {});
       context = null;
       gain = null;
@@ -112,16 +157,19 @@
     function queueSound(key, { interrupt = false } = {}) {
       if (!enabled || destroyed || !Object.hasOwn(sources, key)) return;
       if (interrupt) stopAll();
+      keepAwake();
       queue.push({ key, attempt: 0 });
       drain();
     }
 
     function resetOutput() {
       if (destroyed) return;
+      const wasAwake = Boolean(keepAwakeTimer);
       if (active) queue.unshift({ key: active.key, attempt: active.attempt });
       stopActive();
       closeOutput();
       if (enabled) warmOutput();
+      if (wasAwake) keepAwake();
       drain();
     }
 
@@ -152,7 +200,7 @@
     }
 
     warmOutput();
-    return { destroy, queueSound, resetOutput, setEnabled, stopAll };
+    return { destroy, keepAwake, queueSound, resetOutput, setEnabled, stopAll };
   }
   return createFeedbackAudioController;
 });

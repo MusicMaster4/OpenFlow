@@ -3220,6 +3220,8 @@ function startListening(mode = 'hold', source = 'microphone') {
   }
 
   pendingSystemAudioFeedback = null;
+  // Reopen a parked output stream while the mic opens, so the start cue isn't late.
+  sendOverlayFeedback('wake-sound-output');
   const sessionId = getNextDictationSessionId();
   currentDictationStartedAt = Date.now();
   setOverlayAudioLevel(0);

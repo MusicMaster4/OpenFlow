@@ -415,6 +415,9 @@ function handleFeedback(feedback) {
         interrupt: Boolean(feedback.payload?.interrupt),
       });
       break;
+    case 'wake-sound-output':
+      feedbackAudio.keepAwake();
+      break;
     case 'reset-sound-output':
       feedbackAudio.resetOutput();
       break;
