@@ -21,6 +21,7 @@ const { spawn, spawnSync } = require('child_process');
 const readline = require('readline');
 const { requestTranscription, isRetryableCloudError, compatibilityFallback } = require('./cloud-transcription');
 const { createWindowsTextInserter } = require('./windows-text-inserter');
+const { getOverlayShapeRects } = require('./overlay-shape');
 
 const DEFAULT_SHORTCUT = process.platform === 'darwin' ? 'option+space' : 'ctrl+windows';
 const DEFAULT_PASTE_LAST_SHORTCUT =
@@ -330,6 +331,7 @@ const MAIN_TRANSLATIONS = {
 
 let mainWindow = null;
 let overlayWindow = null;
+let overlayShapeScale = 1;
 let tray = null;
 let trayMenuSignature = '';
 let serviceProcess = null;
@@ -2028,6 +2030,18 @@ function getOverlayBounds(preferredPosition = state.overlayPosition) {
   };
 }
 
+// Clip the native window to the visible pill (see overlay-shape.js). macOS has no window
+// shapes and does not enlarge transparent windows, so it is left alone.
+function applyOverlayShape() {
+  if (process.platform === 'darwin') {
+    return;
+  }
+
+  withOverlayWindow((windowRef) => {
+    windowRef.setShape(getOverlayShapeRects(OVERLAY_WIDTH, OVERLAY_HEIGHT, overlayShapeScale));
+  });
+}
+
 function positionOverlayWindow(preferredPosition = state.overlayPosition, persist = false) {
   if (!overlayWindow || overlayWindow.isDestroyed()) {
     return null;
@@ -2157,6 +2171,9 @@ function resyncOverlayWindowPosition() {
   }
 
   positionOverlayWindow(state.overlayPosition);
+  // The native region is stored in physical pixels, so refresh it in case the display
+  // scale factor changed.
+  applyOverlayShape();
   syncOverlayWindow();
 }
 
@@ -2237,6 +2254,9 @@ function createOverlayWindow() {
     recoverOverlayWindow();
   });
 
+  // Full size until the renderer reports the scale it is actually drawing.
+  overlayShapeScale = 1;
+  applyOverlayShape();
   applyOverlayTopmostState();
   overlayWindow.setIgnoreMouseEvents(false);
   overlayWindow.setMenuBarVisibility(false);
@@ -5532,6 +5552,19 @@ ipcMain.handle('refresh-openrouter-models', async () => refreshOpenRouterModels(
 ipcMain.handle('retry-cloud-transcription', async (_event, retryId) =>
   retryCloudTranscription(retryId),
 );
+ipcMain.on('overlay-shape-scale', (event, scale) => {
+  if (
+    !Number.isFinite(scale) ||
+    !overlayWindow ||
+    overlayWindow.isDestroyed() ||
+    event.sender !== overlayWindow.webContents
+  ) {
+    return;
+  }
+
+  overlayShapeScale = clamp(scale, 0.05, 1);
+  applyOverlayShape();
+});
 ipcMain.on('overlay-drag-move', (_event, position) => {
   positionOverlayWindow(position);
 });

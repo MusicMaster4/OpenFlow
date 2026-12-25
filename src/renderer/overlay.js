@@ -31,6 +31,9 @@ let currentOverlayState = {
 let overlayBgOpacity = 1;
 let overlayScale = 1;
 let overlayDynamicSize = false;
+let shapeScale = 1;
+let targetShapeScale = 1;
+let shapeTimer = null;
 let feedbackTimer = null;
 let activeFeedback = null;
 
@@ -71,6 +74,8 @@ const overlayTooShortLabels = {
 };
 
 const TOO_SHORT_FEEDBACK_MS = 1600;
+// Slightly longer than the .overlay-shell scale transition in overlay.css.
+const SHAPE_SHRINK_DELAY_MS = 320;
 
 const feedbackAudio = window.createFeedbackAudioController({
   sources: {
@@ -204,6 +209,27 @@ function handlePointerMove(event) {
   queueDrag(point);
 }
 
+// Keep the native window clipped to the pill. Growing is applied right away so the pill is
+// never cut off; shrinking waits for the CSS transition to finish.
+function syncShapeScale(scale) {
+  if (scale === targetShapeScale) {
+    return;
+  }
+
+  targetShapeScale = scale;
+  window.clearTimeout(shapeTimer);
+  const apply = () => {
+    shapeScale = scale;
+    window.flowOverlay.setShapeScale(scale);
+  };
+
+  if (scale >= shapeScale) {
+    apply();
+  } else {
+    shapeTimer = window.setTimeout(apply, SHAPE_SHRINK_DELAY_MS);
+  }
+}
+
 // Apply the user's floating-pill customization. Opacity only fades the dark pill
 // backdrop (drawn on the ::before layer); the wave/loader/idle effects stay fully
 // opaque. Scale shrinks the whole pill. With dynamic size, the pill stays at full size
@@ -220,6 +246,7 @@ function applyOverlayStyle(mode, phase) {
     activeFeedback === 'too-short';
   const effectiveScale = overlayDynamicSize && !expanded ? overlayScale * 0.5 : overlayScale;
   root.style.setProperty('--overlay-scale', effectiveScale.toFixed(3));
+  syncShapeScale(effectiveScale);
 }
 
 function renderOverlay(state) {
